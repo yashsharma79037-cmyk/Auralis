@@ -1,0 +1,801 @@
+// ============================================================
+// AURALIS — Database Schema (Phase 1)
+// Postgres + Prisma. Section numbers reference the master spec.
+// ============================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [pg_trgm] // §10 typo-tolerant search v1
+}
+
+// ------------------------------------------------------------
+// ENUMS
+// ------------------------------------------------------------
+
+enum UserRole {
+  USER
+  ADMIN
+}
+
+enum QualityTier { // §14
+  DATA_SAVER // 64–96 kbps
+  NORMAL     // 128 kbps
+  HIGH       // 256/320 kbps
+  LOSSLESS   // FLAC, CD quality+
+  HI_RES     // up to 24-bit/192 kHz, source-limited
+}
+
+enum AudioCodec {
+  WAV
+  FLAC
+  ALAC
+  MP3
+  AAC
+  OPUS
+}
+
+enum IngestStatus { // §15
+  UPLOADED
+  QUEUED
+  PROCESSING
+  READY
+  FAILED
+}
+
+enum AlbumType {
+  ALBUM
+  SINGLE
+  EP
+  COMPILATION
+  LIVE
+  DJ_MIX // §18 gapless handling hint
+}
+
+enum ArtistRole {
+  PRIMARY
+  FEATURED
+}
+
+enum CreditRole { // §35
+  PERFORMER
+  FEATURED_ARTIST
+  COMPOSER
+  LYRICIST
+  PRODUCER
+  MIXING_ENGINEER
+  MASTERING_ENGINEER
+  LABEL
+}
+
+enum LyricsSync { // §23
+  UNSYNCED
+  LINE
+  WORD
+}
+
+enum LyricsVariantKind { // §24–25
+  ORIGINAL
+  TRANSLATION
+  ROMANIZATION
+}
+
+enum PlaylistVisibility { // §29
+  PUBLIC
+  UNLISTED
+  PRIVATE
+}
+
+enum CollabRole { // §30
+  OWNER
+  EDITOR
+  VIEWER
+}
+
+enum PlaylistAction {
+  ADDED_TRACK
+  REMOVED_TRACK
+  REORDERED
+  RENAMED
+  CHANGED_COVER
+  CHANGED_VISIBILITY
+  INVITED
+  REMOVED_COLLABORATOR
+}
+
+enum PlaybackEventType { // §39
+  PLAY
+  COMPLETE
+  SKIP
+  REPEAT
+  FAVORITE
+  UNFAVORITE
+  ADD_TO_PLAYLIST
+  SAVE_ALBUM
+  FOLLOW_ARTIST
+  SEARCH
+  DWELL
+}
+
+enum AffinityKind { // §39
+  ARTIST
+  GENRE
+  MOOD
+  LANGUAGE
+  DECADE
+}
+
+enum StationKind { // §38
+  ARTIST
+  SONG
+  GENRE
+  MOOD
+  LIVE
+}
+
+enum ChartType { // §37
+  GLOBAL_TOP
+  COUNTRY_TOP
+  TRENDING
+  TOP_ALBUMS
+  TOP_ARTISTS
+  GENRE_TOP
+}
+
+enum FlowMixMode { // §20
+  OFF
+  SMOOTH
+  BALANCED
+  DJ
+}
+
+enum NormalizationMode { // §21
+  OFF
+  NORMAL
+  QUIET
+  LOUD
+}
+
+enum StemStatus { // §26
+  NONE
+  QUEUED
+  PROCESSING
+  READY
+  FAILED
+}
+
+// ------------------------------------------------------------
+// USERS, AUTH, SETTINGS  (§9, §17, §22, §43-equivalents)
+// ------------------------------------------------------------
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  username     String   @unique
+  displayName  String
+  passwordHash String
+  avatarUrl    String?
+  role         UserRole @default(USER)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  settings        UserSettings?
+  onboarding      OnboardingPreference?
+  refreshTokens   RefreshToken[]
+  devices         Device[]
+  playlists       Playlist[]            @relation("OwnedPlaylists")
+  collaborations  PlaylistCollaborator[]
+  favTracks       FavoriteTrack[]
+  favAlbums       FavoriteAlbum[]
+  favArtists      FavoriteArtist[]
+  favPlaylists    FavoritePlaylist[]
+  savedAlbums     SavedAlbum[]
+  artistFollows   ArtistFollow[]
+  following       UserFollow[]          @relation("Follower")
+  followers       UserFollow[]          @relation("Followed")
+  playbackEvents  PlaybackEvent[]
+  affinities      AffinityScore[]
+  searchHistory   SearchHistory[]
+  downloads       DownloadEntitlement[]
+  pinnedPlaylists PinnedPlaylist[]
+  playlistActions PlaylistActivity[]
+  addedTracks     PlaylistTrack[]       @relation("AddedBy")
+  sentInvites     PlaylistInvite[]
+}
+
+model RefreshToken {
+  id        String   @id @default(cuid())
+  userId    String
+  tokenHash String   @unique
+  deviceId  String?
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model Device {
+  id        String   @id @default(cuid())
+  userId    String
+  name      String // "Chrome on macOS", "Pixel 9"
+  kind      String // web | pwa | android | ios
+  lastSeen  DateTime @default(now())
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model UserSettings {
+  userId              String            @id
+  wifiQuality         QualityTier       @default(HIGH)      // §17
+  cellularQuality     QualityTier       @default(NORMAL)
+  downloadQuality     QualityTier       @default(HIGH)
+  autoQuality         Boolean           @default(true)      // AUTO mode
+  crossfadeSeconds    Int               @default(0)         // §19: 0..12
+  flowMixMode         FlowMixMode       @default(OFF)       // §20
+  normalization       NormalizationMode @default(NORMAL)    // §21
+  eqPreset            String            @default("flat")    // §22
+  eqBands             Json?             // custom multi-band gains
+  gaplessEnabled      Boolean           @default(true)      // §18
+  autoplayEnabled     Boolean           @default(true)      // §28
+  lyricsFontScale     Float             @default(1.0)       // §23
+  showExplicit        Boolean           @default(true)
+  privateSession      Boolean           @default(false)
+  user                User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model OnboardingPreference { // §9
+  userId    String   @id
+  languages String[] // ["hi","pa","mr","en","ko","ja",...]
+  genres    String[] // genre slugs
+  decades   Int[]    // [1990, 2000, 2010]
+  moods     String[] // mood slugs
+  artistIds String[] // seeded favorite artists
+  completed Boolean  @default(false)
+  updatedAt DateTime @updatedAt
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+// ------------------------------------------------------------
+// CATALOG  (§33–36)
+// ------------------------------------------------------------
+
+model Artist {
+  id               String   @id @default(cuid())
+  slug             String   @unique
+  name             String
+  bio              String?
+  verified         Boolean  @default(false) // admin-verified, §33
+  heroImageUrl     String?
+  avatarUrl        String?
+  monthlyListeners Int      @default(0) // cached, recomputed by worker
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  albums        Album[]
+  trackCredits  TrackArtist[]
+  followers     ArtistFollow[]
+  favoritedBy   FavoriteArtist[]
+  genres        ArtistGenre[]
+  similarFrom   SimilarArtist[] @relation("SimilarFrom")
+  similarTo     SimilarArtist[] @relation("SimilarTo")
+
+  @@index([name])
+}
+
+model SimilarArtist { // precomputed, feeds §33 + radio + autoplay
+  artistId  String
+  similarId String
+  score     Float
+  artist    Artist @relation("SimilarFrom", fields: [artistId], references: [id], onDelete: Cascade)
+  similar   Artist @relation("SimilarTo", fields: [similarId], references: [id], onDelete: Cascade)
+
+  @@id([artistId, similarId])
+}
+
+model Album {
+  id            String    @id @default(cuid())
+  slug          String    @unique
+  title         String
+  type          AlbumType @default(ALBUM)
+  primaryArtistId String
+  releaseDate   DateTime?
+  label         String?
+  copyrightLine String?   // ℗ / © text, §34
+  explicit      Boolean   @default(false)
+  coverUrl      String?
+  dominantColor String?   // extracted hex for dynamic UI, §13
+  isGapless     Boolean   @default(false) // §18
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  primaryArtist Artist          @relation(fields: [primaryArtistId], references: [id])
+  tracks        Track[]
+  genres        AlbumGenre[]
+  savedBy       SavedAlbum[]
+  favoritedBy   FavoriteAlbum[]
+
+  @@index([primaryArtistId])
+  @@index([releaseDate])
+  @@index([title])
+}
+
+model Track {
+  id          String  @id @default(cuid())
+  albumId     String
+  title       String
+  trackNumber Int
+  discNumber  Int     @default(1)
+  durationMs  Int     @default(0)
+  explicit    Boolean @default(false)
+  isrc        String?
+  language    String? // primary language code
+  popularity  Float   @default(0) // decayed play score, worker-maintained
+
+  // ---- audio analysis (worker-filled, §15/§20/§21) ----
+  loudnessLufs Float? // integrated LUFS for normalization
+  truePeakDb   Float?
+  bpm          Float?
+  musicalKey   String? // e.g. "8A" / "C#m"
+  energy       Float?  // 0..1
+  introMs      Int?    // FlowMix mix-in point
+  outroMs      Int?    // FlowMix mix-out point
+  beatGridUrl  String? // storage key of beat-position JSON, optional
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  album        Album                 @relation(fields: [albumId], references: [id], onDelete: Cascade)
+  artists      TrackArtist[]
+  credits      Credit[]
+  source       AudioSource?
+  variants     AudioVariant[]
+  ingestJobs   IngestJob[]
+  lyrics       Lyrics?
+  stems        StemSet?
+  genres       TrackGenre[]
+  moods        TrackMood[]
+  favoritedBy  FavoriteTrack[]
+  inPlaylists  PlaylistTrack[]
+  events       PlaybackEvent[]
+  downloads    DownloadEntitlement[]
+
+  @@index([albumId])
+  @@index([title])
+  @@index([popularity])
+}
+
+model TrackArtist {
+  trackId  String
+  artistId String
+  role     ArtistRole @default(PRIMARY)
+  order    Int        @default(0)
+  track    Track      @relation(fields: [trackId], references: [id], onDelete: Cascade)
+  artist   Artist     @relation(fields: [artistId], references: [id], onDelete: Cascade)
+
+  @@id([trackId, artistId, role])
+  @@index([artistId])
+}
+
+model Credit { // §35
+  id       String     @id @default(cuid())
+  trackId  String
+  role     CreditRole
+  name     String // free-text; may or may not map to an Artist
+  order    Int        @default(0)
+  track    Track      @relation(fields: [trackId], references: [id], onDelete: Cascade)
+
+  @@index([trackId])
+}
+
+// ---- taxonomy (§36) ----
+
+model Genre {
+  id     String        @id @default(cuid())
+  slug   String        @unique
+  name   String
+  tracks TrackGenre[]
+  albums AlbumGenre[]
+  artists ArtistGenre[]
+}
+
+model Mood {
+  id     String      @id @default(cuid())
+  slug   String      @unique
+  name   String
+  tracks TrackMood[]
+}
+
+model TrackGenre {
+  trackId String
+  genreId String
+  track   Track  @relation(fields: [trackId], references: [id], onDelete: Cascade)
+  genre   Genre  @relation(fields: [genreId], references: [id], onDelete: Cascade)
+  @@id([trackId, genreId])
+  @@index([genreId])
+}
+
+model AlbumGenre {
+  albumId String
+  genreId String
+  album   Album @relation(fields: [albumId], references: [id], onDelete: Cascade)
+  genre   Genre @relation(fields: [genreId], references: [id], onDelete: Cascade)
+  @@id([albumId, genreId])
+}
+
+model ArtistGenre {
+  artistId String
+  genreId  String
+  artist   Artist @relation(fields: [artistId], references: [id], onDelete: Cascade)
+  genre    Genre  @relation(fields: [genreId], references: [id], onDelete: Cascade)
+  @@id([artistId, genreId])
+}
+
+// ------------------------------------------------------------
+// AUDIO STORAGE + INGEST  (§14–16)
+// ------------------------------------------------------------
+
+// The uploaded master. Source of truth for what "lossless" may claim.
+model AudioSource {
+  trackId    String     @id
+  storageKey String // private bucket key — never public
+  codec      AudioCodec
+  container  String // wav | flac | m4a | mp3 ...
+  sizeBytes  BigInt
+  durationMs Int
+  bitrateKbps Int?
+  sampleRate Int // Hz
+  bitDepth   Int? // null for lossy sources
+  channels   Int
+  isLossless Boolean // derived from codec — an MP3 master can NEVER yield lossless variants
+  checksum   String // sha256, dedupe + integrity
+  uploadedAt DateTime @default(now())
+  track      Track    @relation(fields: [trackId], references: [id], onDelete: Cascade)
+}
+
+// Derived deliverables. Invariant enforced by the worker:
+// variant quality is capped at source quality (§14 "never fake lossless").
+model AudioVariant {
+  id          String      @id @default(cuid())
+  trackId     String
+  tier        QualityTier
+  codec       AudioCodec
+  container   String
+  storageKey  String
+  sizeBytes   BigInt
+  bitrateKbps Int?
+  sampleRate  Int
+  bitDepth    Int?
+  channels    Int
+  isLossless  Boolean     @default(false)
+  createdAt   DateTime    @default(now())
+  track       Track       @relation(fields: [trackId], references: [id], onDelete: Cascade)
+
+  @@unique([trackId, tier])
+}
+
+model IngestJob { // §15
+  id          String       @id @default(cuid())
+  trackId     String
+  status      IngestStatus @default(UPLOADED)
+  attempts    Int          @default(0)
+  error       String?
+  probeResult Json?        // raw ffprobe output snapshot
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+  track       Track        @relation(fields: [trackId], references: [id], onDelete: Cascade)
+
+  @@index([status])
+  @@index([trackId])
+}
+
+model StemSet { // §26 — self-hosted tracks only, legal gate at upload time
+  trackId          String     @id
+  status           StemStatus @default(NONE)
+  vocalsKey        String?
+  instrumentalKey  String?
+  separatedBy      String? // "demucs-vX" | "provided"
+  createdAt        DateTime   @default(now())
+  updatedAt        DateTime   @updatedAt
+  track            Track      @relation(fields: [trackId], references: [id], onDelete: Cascade)
+}
+
+// ------------------------------------------------------------
+// LYRICS  (§23–25) — authorized/licensed sources only
+// ------------------------------------------------------------
+
+model Lyrics {
+  trackId   String     @id
+  syncType  LyricsSync @default(UNSYNCED)
+  language  String
+  source    String // "admin" | "provider:<name>" | "user:<id>"
+  createdAt DateTime   @default(now())
+  updatedAt DateTime   @updatedAt
+
+  track    Track          @relation(fields: [trackId], references: [id], onDelete: Cascade)
+  lines    LyricLine[]
+  variants LyricsVariant[]
+}
+
+model LyricLine {
+  id       String  @id @default(cuid())
+  lyricsId String
+  index    Int
+  startMs  Int?    // null when UNSYNCED
+  endMs    Int?
+  text     String
+  words    Json?   // [{t:"word", s:ms, e:ms}] when WORD-synced
+  lyrics   Lyrics  @relation(fields: [lyricsId], references: [id], onDelete: Cascade)
+
+  @@unique([lyricsId, index])
+}
+
+model LyricsVariant { // translation + romanization, cached (§24–25)
+  id         String            @id @default(cuid())
+  lyricsId   String
+  kind       LyricsVariantKind
+  sourceLang String
+  targetLang String // for ROMANIZATION: same lang, latin script
+  provider   String // adapter name, never hard-coded vendor
+  lines      Json   // [{index, text}] aligned to LyricLine.index
+  createdAt  DateTime          @default(now())
+  lyrics     Lyrics            @relation(fields: [lyricsId], references: [id], onDelete: Cascade)
+
+  @@unique([lyricsId, kind, targetLang])
+}
+
+// ------------------------------------------------------------
+// PLAYLISTS + COLLABORATION  (§27, §29–30)
+// ------------------------------------------------------------
+
+model Playlist {
+  id             String             @id @default(cuid())
+  ownerId        String
+  title          String
+  description    String?
+  coverUrl       String?
+  collageSeed    Json?              // album covers used for generated collage
+  visibility     PlaylistVisibility @default(PRIVATE)
+  isCollaborative Boolean           @default(false)
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+
+  owner         User                   @relation("OwnedPlaylists", fields: [ownerId], references: [id], onDelete: Cascade)
+  tracks        PlaylistTrack[]
+  collaborators PlaylistCollaborator[]
+  invites       PlaylistInvite[]
+  activity      PlaylistActivity[]
+  favoritedBy   FavoritePlaylist[]
+  pinnedBy      PinnedPlaylist[]
+
+  @@index([ownerId])
+}
+
+model PlaylistTrack {
+  id         String   @id @default(cuid())
+  playlistId String
+  trackId    String
+  position   Float // fractional indexing → cheap drag-reorder (§29)
+  addedById  String?
+  addedAt    DateTime @default(now())
+
+  playlist Playlist @relation(fields: [playlistId], references: [id], onDelete: Cascade)
+  track    Track    @relation(fields: [trackId], references: [id], onDelete: Cascade)
+  addedBy  User?    @relation("AddedBy", fields: [addedById], references: [id], onDelete: SetNull)
+
+  @@index([playlistId, position])
+  @@index([trackId])
+}
+
+model PlaylistCollaborator {
+  playlistId String
+  userId     String
+  role       CollabRole @default(VIEWER)
+  invitedById String?
+  joinedAt   DateTime   @default(now())
+  playlist   Playlist   @relation(fields: [playlistId], references: [id], onDelete: Cascade)
+  user       User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([playlistId, userId])
+  @@index([userId])
+}
+
+model PlaylistInvite {
+  id         String     @id @default(cuid())
+  playlistId String
+  token      String     @unique
+  role       CollabRole @default(EDITOR)
+  createdById String
+  expiresAt  DateTime?
+  revokedAt  DateTime?
+  createdAt  DateTime   @default(now())
+  playlist   Playlist   @relation(fields: [playlistId], references: [id], onDelete: Cascade)
+  createdBy  User       @relation(fields: [createdById], references: [id], onDelete: Cascade)
+}
+
+model PlaylistActivity { // §30 activity history
+  id         String         @id @default(cuid())
+  playlistId String
+  actorId    String?
+  action     PlaylistAction
+  meta       Json?          // {trackId, from, to, title, ...}
+  createdAt  DateTime       @default(now())
+  playlist   Playlist       @relation(fields: [playlistId], references: [id], onDelete: Cascade)
+  actor      User?          @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([playlistId, createdAt])
+}
+
+// ------------------------------------------------------------
+// LIBRARY, FAVORITES, FOLLOWS  (§31–32)
+// ------------------------------------------------------------
+
+model FavoriteTrack {
+  userId    String
+  trackId   String
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  track     Track    @relation(fields: [trackId], references: [id], onDelete: Cascade)
+  @@id([userId, trackId])
+  @@index([trackId])
+}
+
+model FavoriteAlbum {
+  userId    String
+  albumId   String
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  album     Album    @relation(fields: [albumId], references: [id], onDelete: Cascade)
+  @@id([userId, albumId])
+}
+
+model FavoriteArtist {
+  userId    String
+  artistId  String
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  artist    Artist   @relation(fields: [artistId], references: [id], onDelete: Cascade)
+  @@id([userId, artistId])
+}
+
+model FavoritePlaylist {
+  userId     String
+  playlistId String
+  createdAt  DateTime @default(now())
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  playlist   Playlist @relation(fields: [playlistId], references: [id], onDelete: Cascade)
+  @@id([userId, playlistId])
+}
+
+model SavedAlbum { // Library › Albums (§31)
+  userId    String
+  albumId   String
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  album     Album    @relation(fields: [albumId], references: [id], onDelete: Cascade)
+  @@id([userId, albumId])
+}
+
+model ArtistFollow {
+  userId    String
+  artistId  String
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  artist    Artist   @relation(fields: [artistId], references: [id], onDelete: Cascade)
+  @@id([userId, artistId])
+  @@index([artistId])
+}
+
+model UserFollow {
+  followerId String
+  followedId String
+  createdAt  DateTime @default(now())
+  follower   User     @relation("Follower", fields: [followerId], references: [id], onDelete: Cascade)
+  followed   User     @relation("Followed", fields: [followedId], references: [id], onDelete: Cascade)
+  @@id([followerId, followedId])
+}
+
+model PinnedPlaylist {
+  userId     String
+  playlistId String
+  order      Int      @default(0)
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  playlist   Playlist @relation(fields: [playlistId], references: [id], onDelete: Cascade)
+  @@id([userId, playlistId])
+}
+
+// ------------------------------------------------------------
+// EVENTS, RECOMMENDATIONS, CHARTS, RADIO  (§28, §37–39)
+// ------------------------------------------------------------
+
+// Append-only. Feeds affinities, charts, autoplay, stats.
+model PlaybackEvent {
+  id         BigInt            @id @default(autoincrement())
+  userId     String?
+  trackId    String?
+  type       PlaybackEventType
+  positionMs Int?
+  listenedMs Int?              // qualifies a stream when >= threshold (§37)
+  quality    QualityTier?
+  deviceId   String?
+  context    Json?             // {source:"playlist"|"radio"|..., id}
+  createdAt  DateTime          @default(now())
+
+  user  User?  @relation(fields: [userId], references: [id], onDelete: SetNull)
+  track Track? @relation(fields: [trackId], references: [id], onDelete: SetNull)
+
+  @@index([userId, createdAt])
+  @@index([trackId, createdAt])
+  @@index([type, createdAt])
+}
+
+model AffinityScore { // worker-maintained, decayed over time
+  userId    String
+  kind      AffinityKind
+  key       String // artistId | genre slug | mood slug | lang | decade
+  score     Float
+  updatedAt DateTime @updatedAt
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, kind, key])
+  @@index([userId, kind, score])
+}
+
+model ChartEntry { // recomputed on schedule; spam-filtered upstream (§37)
+  id        String    @id @default(cuid())
+  type      ChartType
+  period    String // "2026-08-10" | "2026-W32"
+  region    String    @default("GLOBAL") // ISO country or GLOBAL
+  rank      Int
+  entityId  String // trackId | albumId | artistId depending on type
+  score     Float
+  createdAt DateTime  @default(now())
+
+  @@unique([type, period, region, rank])
+  @@index([type, region, period])
+}
+
+model RadioStation { // §38
+  id        String      @id @default(cuid())
+  kind      StationKind
+  name      String
+  seedId    String?     // artistId/trackId/genre/mood slug
+  config    Json?       // live stations: provider adapter config, never raw rebroadcast
+  coverUrl  String?
+  createdAt DateTime    @default(now())
+}
+
+// ------------------------------------------------------------
+// SEARCH + OFFLINE  (§10, downloads §17/§29)
+// ------------------------------------------------------------
+
+model SearchHistory {
+  id        String   @id @default(cuid())
+  userId    String
+  query     String
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+}
+
+model DownloadEntitlement { // server-side record of permitted offline copies
+  id        String      @id @default(cuid())
+  userId    String
+  trackId   String
+  tier      QualityTier
+  deviceId  String?
+  expiresAt DateTime?   // license window; client re-validates
+  createdAt DateTime    @default(now())
+  user      User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  track     Track       @relation(fields: [trackId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, trackId, deviceId])
+}
